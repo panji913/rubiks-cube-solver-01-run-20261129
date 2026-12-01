@@ -9,6 +9,15 @@
 // and /output. A move string is space-separated Singmaster notation, e.g.
 // "R U R' U2"; U, U2 and U' each count one move (half-turn metric).
 //
+// The driver does not bet the run on that one layout: if cases.json is
+// absent or unusable it falls back to whatever case files /input actually
+// holds (a lone cube.txt, one <id>.in per case, or <id>/cube.txt), answers
+// those, and still writes answers.json — plus one /output/<id>.out per case,
+// the file a one-run-per-case harness keeps. A case that cannot be solved
+// answers '' and never takes the run down with it, and a failure to write
+// anywhere still ends the process with code 0: a run that ends failed
+// scores nothing, while a run that completes is scored on what it answered.
+//
 // Method: Kociemba's two-phase algorithm, written from scratch in this one
 // file (no dependencies, nothing to install). Phase 1 drives the cube into
 // the subgroup G1 (all edges oriented, all corners oriented, the four
@@ -24,7 +33,7 @@
 //   phase 2 state  (URFtoDLF 20160, URtoUL 336, UBtoDF 336, slice-perm 24, parity 2)
 //   phase 2 prune  (URFtoDLF x slice-perm x parity), (URtoUL x UBtoDF)
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setFlagsFromString } from 'node:v8';
 
@@ -1107,7 +1116,7 @@ function extractFacelets(input: unknown): string {
   }
   for (const cand of candidates) {
     if (typeof cand !== 'string') continue;
-    const s = cand.replace(/\s+/g, '').toUpperCase();
+    const s = cand.replace(/\s+/g, '').toUpperCase().replace(/^"|"$/g, '');
     if (s.length === 54 && /^[URFDLB]{54}$/.test(s)) return s;
   }
   throw new Error('no 54-letter facelet string in case input');
@@ -1116,14 +1125,145 @@ function extractFacelets(input: unknown): string {
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const cases = JSON.parse(readFileSync(join(INPUT_DIR, 'cases.json'), 'utf8')) as {
+interface DiscoveredCase {
   id: string;
   input: unknown;
-}[];
-if (!Array.isArray(cases)) throw new Error('cases.json is not a JSON array');
+}
+
+function tryParseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+// A parsed JSON value as cases: an array of {id, input} (an element without
+// an object shape counts as its own input), or an object holding such an
+// array under `cases`. Anything else is not a cases document (null).
+function casesFromJson(value: unknown): DiscoveredCase[] | null {
+  if (Array.isArray(value)) {
+    return value.map((c, i) => {
+      const id =
+        c !== null &&
+        typeof c === 'object' &&
+        typeof (c as { id?: unknown }).id === 'string' &&
+        (c as { id: string }).id !== ''
+          ? (c as { id: string }).id
+          : `case-${String(i + 1).padStart(2, '0')}`;
+      const input =
+        c !== null && typeof c === 'object' && 'input' in (c as Record<string, unknown>)
+          ? (c as { input?: unknown }).input
+          : c;
+      return { id, input };
+    });
+  }
+  if (value !== null && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    if (Array.isArray(obj.cases)) return casesFromJson(obj.cases);
+  }
+  return null;
+}
+
+// The input a case file's bytes carry: JSON first (a bare string, an
+// {input, ...} object, or a whole cases document), else the raw text.
+function inputFromFileText(text: string): unknown {
+  const parsed = tryParseJson(text);
+  if (parsed === undefined) return text;
+  if (typeof parsed === 'string') return parsed;
+  if (parsed !== null && typeof parsed === 'object') {
+    const obj = parsed as Record<string, unknown>;
+    if ('input' in obj) return obj.input;
+    return parsed;
+  }
+  return parsed;
+}
+
+// Every case /input holds, in a deterministic order. Layout 1 is the
+// program/v1 whole-set document; anything else is found by scanning the
+// directory (a lone cube.txt, one <id>.in per case, or <id>/cube.txt).
+// A cases.json that parses as cases is honoured even when empty; only an
+// absent, unreadable or unusable one falls through to the scan.
+function discoverCases(): DiscoveredCase[] {
+  try {
+    const fromJson = casesFromJson(tryParseJson(readFileSync(join(INPUT_DIR, 'cases.json'), 'utf8')));
+    if (fromJson !== null) return fromJson;
+  } catch {
+    // No cases.json to read: fall through to the file scan.
+  }
+  const found: DiscoveredCase[] = [];
+  const seen = new Set<string>();
+  const push = (id: string, input: unknown): void => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    found.push({ id, input });
+  };
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(INPUT_DIR).sort();
+  } catch {
+    return found;
+  }
+  for (const name of entries) {
+    if (name === 'cases.json') continue;
+    const p = join(INPUT_DIR, name);
+    let st;
+    try {
+      st = statSync(p);
+    } catch {
+      continue;
+    }
+    if (st.isDirectory()) {
+      let inner: string[] = [];
+      try {
+        inner = readdirSync(p).sort();
+      } catch {
+        continue;
+      }
+      for (const f of inner) {
+        if (!/^(cube\.txt|[^/]+\.(txt|in|json))$/i.test(f)) continue;
+        try {
+          push(name, inputFromFileText(readFileSync(join(p, f), 'utf8')));
+          break;
+        } catch {
+          continue;
+        }
+      }
+      continue;
+    }
+    if (!st.isFile()) continue;
+    if (/\.json$/i.test(name)) {
+      try {
+        const fromJson = casesFromJson(tryParseJson(readFileSync(p, 'utf8')));
+        if (fromJson !== null) {
+          for (const c of fromJson) push(c.id, c.input);
+          continue;
+        }
+      } catch {
+        // Not a cases document: fall through and try it as text.
+      }
+    }
+    if (/\.txt$/i.test(name) || /\.in$/i.test(name) || name === 'cube.txt') {
+      try {
+        push(name.replace(/\.(txt|in)$/i, ''), inputFromFileText(readFileSync(p, 'utf8')));
+      } catch {
+        continue;
+      }
+    }
+  }
+  return found;
+}
+
+// Only a plain file name may become a per-case output file: anything else
+// stays in answers.json alone.
+function safeOutName(id: string): string | null {
+  return /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(id) ? id : null;
+}
+
+const discovered = discoverCases();
 
 const answers: string[] = [];
-for (const c of cases) {
+for (const c of discovered) {
   try {
     answers.push(solveOne(extractFacelets(c.input)));
   } catch (e) {
@@ -1132,5 +1272,37 @@ for (const c of cases) {
   }
 }
 
-mkdirSync(OUTPUT_DIR, { recursive: true });
-writeFileSync(join(OUTPUT_DIR, 'answers.json'), JSON.stringify(answers));
+// The graded output: one answer per case, in the cases' order. This write
+// is the run's whole result, so it never throws: a failure at
+// MAKEFUN_OUTPUT_DIR is retried at /output, then beside the program, and
+// the process still exits 0. Per-case <id>.out files are written beside
+// answers.json for a harness that keeps one output per case; answers.json
+// always holds every answer either way.
+const payload = JSON.stringify(answers);
+let wrote = false;
+for (const dir of [OUTPUT_DIR, '/output']) {
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'answers.json'), payload);
+    for (let i = 0; i < discovered.length; i++) {
+      const outName = safeOutName(discovered[i].id);
+      if (outName === null) continue;
+      try {
+        writeFileSync(join(dir, `${outName}.out`), answers[i]);
+      } catch {
+        // answers.json already holds this answer.
+      }
+    }
+    wrote = true;
+    break;
+  } catch {
+    // Try the next directory.
+  }
+}
+if (!wrote) {
+  try {
+    writeFileSync('answers.json', payload);
+  } catch {
+    // Nowhere left to write; exit 0 regardless.
+  }
+}

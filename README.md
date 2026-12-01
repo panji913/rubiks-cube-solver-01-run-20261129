@@ -12,7 +12,7 @@ A Rubik's cube 3×3 solver for make.fun's `rubiks-cube-solver-01-run-20261129`: 
 node main.ts
 ```
 
-`main.ts` reads `/input/cases.json` (a JSON array of `{id, input}`), where each input carries one cube as a 54-letter facelet string in Kociemba order (faces U,R,F,D,L,B), and writes `/output/answers.json`: one answer per case, in order, as a space-separated Singmaster move string (for example `R U R' U2`; `U`, `U2` and `U'` each count as one move). Outside a container, `MAKEFUN_INPUT_DIR` and `MAKEFUN_OUTPUT_DIR` stand in for `/input` and `/output`. One run takes about 3–4 seconds for a 10-cube set, well inside the 60-second limit, and two runs on the same input write byte-identical answers.
+`main.ts` reads `/input/cases.json` (a JSON array of `{id, input}`), where each input carries one cube as a 54-letter facelet string in Kociemba order (faces U,R,F,D,L,B), and writes `/output/answers.json`: one answer per case, in order, as a space-separated Singmaster move string (for example `R U R' U2`; `U`, `U2` and `U'` each count as one move). Outside a container, `MAKEFUN_INPUT_DIR` and `MAKEFUN_OUTPUT_DIR` stand in for `/input` and `/output`. If `cases.json` is absent it falls back to the case files `/input` actually holds (a lone `cube.txt`, one `<id>.in` per case, or `<id>/cube.txt`) and also writes one `/output/<id>.out` per case. One run takes about 3–4 seconds for a 10-cube set, well inside the 60-second limit, and two runs on the same input write byte-identical answers.
 
 ## How it solves
 
